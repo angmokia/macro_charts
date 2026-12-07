@@ -786,11 +786,75 @@ def _normalize_tenor_bucket(row):
     nearest = min(NOTE_BOND_TENORS, key=lambda t: abs(t - decimal_years))
     return f"{nearest}-Year"
 
+TD_BASE = "https://www.treasurydirect.gov/TA_WS/securities"
+
+def _term_offset(term):
+    # "13-Week" / "7-Year" / "29-Year 11-Month" / "42-Day" -> DateOffset (for maturity of new issues)
+    y = re.search(r"(\d+)-Year", term or ""); m = re.search(r"(\d+)-Month", term or "")
+    w = re.search(r"(\d+)-Week", term or ""); d = re.search(r"(\d+)-Day", term or "")
+    if not any([y, m, w, d]):
+        return None
+    return pd.DateOffset(years=int(y.group(1)) if y else 0, months=int(m.group(1)) if m else 0,
+                         weeks=int(w.group(1)) if w else 0, days=int(d.group(1)) if d else 0)
+
+def _treasurydirect_recent_and_upcoming():
+    """TreasuryDirect's own auction feed (same Treasury source, different API). Used to fill the
+    gap when FiscalData's auctions_query lags - in Nov-2026 it stopped updating after the
+    22-Oct auctions (no rows issued after 30-Oct, and some late-Oct auctions never appeared),
+    so the 'Upcoming Issuances' table went empty. Field mapping verified against overlapping
+    CUSIPs: competitiveAuctionCloseDate = auction_date, grandTotalParAwarded = total_accepted."""
+    rows = []
+    for path in ("auctioned?format=json&days=120", "upcoming?format=json"):
+        try:
+            r = requests.get(f"{TD_BASE}/{path}", timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            rows.extend(r.json())
+        except Exception:
+            continue
+    if not rows:
+        return pd.DataFrame()
+    nz = lambda v: v if v not in ("", None) else None
+    td = pd.DataFrame([{
+        "cusip": x.get("cusip"),
+        "security_type": "CMB" if x.get("cashManagementBill") == "Yes" else x.get("securityType"),
+        "security_term": x.get("securityTerm") + (" TIPS" if x.get("inflationProtected") == "Yes" else ""),
+        "security_term_week_year": x.get("securityTerm"),
+        "original_security_term": nz(x.get("originalSecurityTerm")),
+        "auction_date": nz(x.get("auctionDate")) or nz(x.get("competitiveAuctionCloseDate")),
+        "issue_date": nz(x.get("issueDate")),
+        "maturity_date": nz(x.get("maturityDate")),
+        "offering_amt": nz(x.get("offeringAmount")),
+        "total_accepted": nz(x.get("grandTotalParAwarded")),
+        "bid_to_cover_ratio": nz(x.get("bidToCoverRatio")),
+        "source": "TreasuryDirect",
+    } for x in rows])
+    return td.drop_duplicates(["cusip", "issue_date", "security_term"], keep="first")
+
 @st.cache_data(ttl=21600)  # Treasury auction calendar only changes a few times/week
 def load_auctions_data():
     df = _download_all_auctions()
+    td = _treasurydirect_recent_and_upcoming()
     for col in ["issue_date", "auction_date", "maturity_date"]:
         df[col] = pd.to_datetime(df[col], errors="coerce")
+        if not td.empty:
+            td[col] = pd.to_datetime(td[col], errors="coerce")
+    if not td.empty:
+        # only add auctions FiscalData doesn't have yet (same CUSIP + issue date = same auction)
+        have = set(zip(df["cusip"], df["issue_date"]))
+        td = td[[(c, d) not in have for c, d in zip(td["cusip"], td["issue_date"])]].copy()
+        # upcoming reopenings: inherit maturity/original term from the CUSIP's earlier issue;
+        # brand-new issues: maturity = issue date + term
+        both = pd.concat([df, td])
+        mat = both.dropna(subset=["maturity_date"]).drop_duplicates("cusip", keep="last").set_index("cusip")["maturity_date"]
+        orig = both.dropna(subset=["original_security_term"])
+        orig = orig[orig["original_security_term"] != "null"].drop_duplicates("cusip", keep="last").set_index("cusip")["original_security_term"]
+        miss = td["maturity_date"].isna()
+        td.loc[miss, "maturity_date"] = td.loc[miss, "cusip"].map(mat)
+        miss = td["maturity_date"].isna()
+        td.loc[miss, "maturity_date"] = [d + o if (o := _term_offset(t)) is not None and pd.notna(d) else pd.NaT
+                                         for d, t in zip(td.loc[miss, "issue_date"], td.loc[miss, "security_term"])]
+        td["original_security_term"] = td["original_security_term"].fillna(td["cusip"].map(orig)).fillna(td["security_term"])
+        df = pd.concat([df, td], ignore_index=True)
     for col in ["offering_amt", "total_accepted", "bid_to_cover_ratio"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     # Bucket by true original tenor everywhere downstream, not remaining-maturity-at-auction.
@@ -833,7 +897,10 @@ def get_upcoming_issuances(df, days_ahead):
     # columns the tables need (returning the raw slice crashed the Offering ($B) column with a
     # KeyError whenever Treasury hadn't posted any auctions inside the window yet).
     upcoming["offering_amt_bil"] = upcoming["offering_amt"] / 1e9
-    upcoming = upcoming[["auction_date", "issue_date", "security_type", "security_term_week_year", "cusip", "offering_amt_bil"]].sort_values("issue_date")
+    # auction_term = what is actually being auctioned (e.g. a 4-Week reopening); the bucket column
+    # keeps the original-program tenor used by the summary charts
+    upcoming["auction_term"] = upcoming["security_term"].fillna(upcoming["security_term_week_year"]) if "security_term" in upcoming else upcoming["security_term_week_year"]
+    upcoming = upcoming[["auction_date", "issue_date", "security_type", "auction_term", "security_term_week_year", "cusip", "offering_amt_bil"]].sort_values(["issue_date", "auction_date"])
     summary = upcoming.groupby("security_term_week_year")["offering_amt_bil"].sum().reset_index()
     summary = summary.rename(columns={"offering_amt_bil": "Total Issuance (Billion $)"})
     return upcoming, _sort_by_tenor(summary, "security_term_week_year")
@@ -1904,7 +1971,7 @@ PREFETCH_FRED_SERIES = [
     "DHLCRC1Q027SBEA", "DTRSRC1Q027SBEA", "DRCARC1Q027SBEA", "DFSARC1Q027SBEA",
     "DIFSRC1Q027SBEA", "DOTSRC1Q027SBEA", "DNPIRC1Q027SBEA", "DDURRG3M086SBEA",
     "DNDGRG3M086SBEA", "DSERRG3M086SBEA", "PCE", "PCEDG", "PCEND", "PCES", "GASREGW", "GASDESW",
-    "CES0500000003", "CIVPART", "LNS11300060", "ICSA", "JTSJOL", "JTSQUR", "JTSLDR", "JTSHIR",
+    "CES0500000003", "CIVPART", "LNS11300060", "ICSA", "JTSJOL", "UNEMPLOY", "JTSQUR", "JTSLDR", "JTSHIR",
     "U1RATE", "U2RATE", "U4RATE", "U5RATE", "U6RATE", "CGBD25O", "LNS14000003", "LNS14000002",
     "LNS14000006", "LNS14000009", "LNS14000012", "LNS14027662", "ADPWINDCONNERSA",
     "ADPWINDINFONERSA", "ADPWINDPROBUSNERSA", "ADPWINDLSHPNERSA", "ADPWINDEDHLTNERSA",
@@ -2649,6 +2716,10 @@ with tabs[0]:
     if upcoming.empty:
         st.caption(f"No auctions with an issue date in the next {days_ahead} days have been posted yet - Treasury's "
                    f"auction dataset currently runs to {auctions['issue_date'].max():%d %b %Y}. Widen the window or check back later.")
+    elif upcoming["offering_amt_bil"].isna().any():
+        st.caption("Upcoming auctions marked TBA are on Treasury's tentative calendar but their size isn't announced "
+                   "yet (sizes come out a few days before each auction), so they're excluded from the issuance totals. "
+                   "Recent and upcoming auctions are filled from TreasuryDirect when Treasury's FiscalData feed lags.")
     maturing, maturity_summary = get_maturing_treasuries(auctions, days_ahead)
     outstanding_mat, outstanding_maturity_summary = get_outstanding_by_remaining_maturity(auctions)
 
@@ -2663,8 +2734,8 @@ with tabs[0]:
         header=dict(values=["Auction Date", "Issue Date", "Type", "Term", "CUSIP", "Offering ($B)"],
                     fill_color=PLOT_BG, font=dict(color="white", size=12), align="center", height=28),
         cells=dict(values=[upcoming["auction_date"].dt.strftime("%Y-%m-%d"), upcoming["issue_date"].dt.strftime("%Y-%m-%d"),
-                            upcoming["security_type"], upcoming["security_term_week_year"], upcoming["cusip"],
-                            upcoming["offering_amt_bil"].round(2)],
+                            upcoming["security_type"], upcoming["auction_term"], upcoming["cusip"],
+                            upcoming["offering_amt_bil"].map(lambda v: "TBA" if pd.isna(v) else f"{v:,.2f}")],
                    fill_color=PAPER_BG, font=dict(color="#e0e0e0", size=11), align="center")
     ))
     fig_upcoming.update_layout(**base_layout(f"Upcoming Issuances — Next {days_ahead}d (${total_issuance:,.1f}B)", height=420))
@@ -3392,14 +3463,14 @@ with tabs[4]:
             "Trade & Transport":  "ADPWINDTTUNERSA",
             "Financial":          "ADPWINDFINNERSA",
         }
-        # 29 independent FRED series fetched concurrently instead of one at a time - this tab
+        # 30 independent FRED series fetched concurrently instead of one at a time - this tab
         # had the same "sequential dict-comprehension fetch" pattern as the Prices tab's CPI/PCE
         # components, just spread across wages/NFP/LFPR/unemployment/demographics/claims/JOLTS/ADP.
         _labor_jobs = (
             [("CES0500000003", "Avg Hourly Earnings"), ("PAYEMS", "NFP"),
              ("CIVPART", "Labour Force Participation Rate"), ("LNS11300060", "Prime-Age LFPR (25-54)"),
              ("ICSA", "Initial Claims"),
-             ("JTSJOL", "Job Openings (k)"), ("JTSQUR", "Quits Rate"),
+             ("JTSJOL", "Job Openings (k)"), ("UNEMPLOY", "Unemployed (k)"), ("JTSQUR", "Quits Rate"),
              ("JTSLDR", "Layoffs Rate"), ("JTSHIR", "Hire Rate")]
             + [("U1RATE","U1"), ("U2RATE","U2"), ("UNRATE","U3"),
                ("U4RATE","U4"), ("U5RATE","U5"), ("U6RATE","U6"), ("CGBD25O","U7 BA+")]
@@ -3516,6 +3587,27 @@ with tabs[4]:
     fig_jolts.update_yaxes(gridcolor=GRID_COLOR)
     add_recessions(fig_jolts, recessions, rows=[1,1,2,2], cols=[1,2,1,2])
 
+    # Job openings per unemployed person (V/U ratio): above 1 = more openings than job seekers.
+    # Inner join on month, so months missing from either survey (e.g. Oct-2025, shutdown) are skipped.
+    fig_vu, vu = go.Figure(), None
+    unemployed = _labor_raw["Unemployed (k)"]
+    if not jolts_openings.empty and not unemployed.empty:
+        vu = pd.concat([jolts_openings["Job Openings (k)"], unemployed["Unemployed (k)"]], axis=1).dropna()
+        vu["Openings per Unemployed"] = vu["Job Openings (k)"] / vu["Unemployed (k)"]
+    if vu is not None and not vu.empty:
+        fig_vu.add_trace(go.Scatter(
+            x=vu.index, y=vu["Openings per Unemployed"], name="Openings per Unemployed",
+            mode="lines", line=dict(color="#26a69a", width=2),
+            customdata=vu[["Job Openings (k)", "Unemployed (k)"]] / 1000,
+            hovertemplate="%{y:.2f}<br>Openings: %{customdata[0]:.2f}M<br>"
+                          "Unemployed: %{customdata[1]:.2f}M<extra></extra>"))
+        fig_vu.add_hline(y=1, line_dash="dash", line_color="#90a4d4", line_width=1,
+                         annotation_text="1.0 = one opening per unemployed person",
+                         annotation_position="bottom left", annotation_font_size=10)
+        fig_vu.update_layout(**base_layout(
+            f"Job Openings per Unemployed Person ({vu['Openings per Unemployed'].iloc[-1]:.2f} in {vu.index[-1]:%b %Y})"))
+        add_recessions(fig_vu, recessions)
+
     # Beveridge curve
     if not jolts_openings.empty and "U3" in unemp_data.columns:
         merged_bev = pd.concat([
@@ -3560,6 +3652,7 @@ with tabs[4]:
         ("Demographics", fig_demo, demo),
         ("Initial Claims", fig_claims, claims),
         ("JOLTS", fig_jolts, pd.concat([jolts_openings, jolts_quits, jolts_layoffs, jolts_hire], axis=1)),
+        ("Job Openings per Unemployed", fig_vu, vu),
         ("Beveridge Curve", fig_bev, merged_bev if not jolts_openings.empty else None),
         ("ADP Sectors", fig_adp, adp_sectors),
     ]
